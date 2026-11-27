@@ -110,6 +110,7 @@ struct KCPFormat
 #define KCP_SEGMENT_NUMBERED  (1 << 0)
 #define KCP_SEGMENT_ANCHOR    (1 << 1)
 #define KCP_SEGMENT_SENT      (1 << 2)
+#define KCP_SEGMENT_ACKED     (1 << 3)
 
 #define KCP_EVENT_CREATE   0
 #define KCP_EVENT_REMOVE   1

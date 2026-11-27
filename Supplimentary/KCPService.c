@@ -11,6 +11,9 @@
 
 #define KCP_BUFFER_ALLIGNMENT  1024
 
+#define KCP_FLUSH_STATE_CHANGE  (1 << 0)  // A segment is sent again by fast resend
+#define KCP_FLUSH_STATE_LOST    (1 << 1)  // A segment is sent again by timeout
+
 // KCP congestion control
 
 static void InitializeKCPCongestion(struct KCPCongestion* congestion)
@@ -117,8 +120,8 @@ static void HandleKCPCongestionRTTSample(struct KCPCongestion* congestion, uint3
     congestion->rttvar += (uint32_t)(((int32_t)delta - (int32_t)congestion->rttvar) / 4);
   }
 
-  rto              = congestion->srtt + ((congestion->interval > 0) ? congestion->interval : 1);
-  rto             += 4 * congestion->rttvar;
+  rto              = 4 * congestion->rttvar;
+  rto              = congestion->srtt + ((rto > congestion->interval) ? rto : congestion->interval);
   congestion->rto  = (rto < KCP_RTO_MIN) ? KCP_RTO_MIN : (rto > KCP_RTO_MAX) ? KCP_RTO_MAX : rto;
 }
 
@@ -201,7 +204,7 @@ static int ExpandKCPQueue(struct KCPQueue* queue, uint32_t size)
   return 0;
 }
 
-static int PutIntoKCPQueue(struct KCPQueue* queue, struct KCPSegment* segment, uint32_t window)
+static int PutIntoKCPQueue(struct KCPQueue* queue, struct KCPSegment* segment, uint32_t window, uint32_t next)
 {
   int32_t difference;
   uint32_t number;
@@ -214,21 +217,40 @@ static int PutIntoKCPQueue(struct KCPQueue* queue, struct KCPSegment* segment, u
     return -ENOMEM;
   }
 
-  mask = queue->size - 1;
+  mask       = queue->size - 1;
+  difference = (int32_t)(le32toh(segment->control->sn) - next);
 
-  if (queue->head == queue->tail)
+  if ((queue->head == queue->tail) &&
+      ((difference < 0) ||
+       (difference >= window)))
   {
+    // An empty queue takes a segment out of the window from next as the start of the
+    // peer's sequence: a conversation made anew while the peer goes on
     queue->slots[queue->tail & mask] = segment;
     queue->tail ++;
     return 0;
   }
 
-  difference = (int32_t)(le32toh(segment->control->sn) - le32toh(queue->slots[queue->head & mask]->control->sn));
-
-  if (difference <= 0)
+  if ((queue->head == queue->tail) ||
+      (queue->slots[queue->head & mask] == NULL))
   {
-    // Segment is too old
-    return -EBADF;
+    // Nothing at the head yet: the head stands for next, segments wait for the ones before them
+    if (difference < 0)
+    {
+      // Segment is too old
+      return -EBADF;
+    }
+  }
+  else
+  {
+    // The head holds a segment, at least the anchor of the last message
+    difference = (int32_t)(le32toh(segment->control->sn) - le32toh(queue->slots[queue->head & mask]->control->sn));
+
+    if (difference <= 0)
+    {
+      // Segment is too old
+      return -EBADF;
+    }
   }
 
   if (difference >= window)
@@ -470,15 +492,17 @@ static int HandleIncomingKCPSegment(struct KCPService* service, struct KCPConver
   struct KCPCongestion* congestion;
   struct KCPControl* control;
   struct KCPQueue* queue;
+  uint32_t sequence;
   uint32_t number;
   uint32_t entry;
+  uint32_t stamp;
   uint32_t time;
   uint32_t mask;
   uint16_t size;
+  int32_t delay;
   size_t length;
   size_t count;
   int result;
-  int guard;
 
   congestion = &conversation->congestion;
   control    = segment->control;
@@ -490,7 +514,7 @@ static int HandleIncomingKCPSegment(struct KCPService* service, struct KCPConver
   switch (control->cmd)
   {
     case KCP_CMD_PUSH:
-      if ((result = PutIntoKCPQueue(&conversation->inbound, segment, congestion->control.wnd)) < 0)
+      if ((result = PutIntoKCPQueue(&conversation->inbound, segment, congestion->control.wnd, congestion->rcvnxt)) < 0)
       {
         if ((result == -EBADF) ||
             (result == -EEXIST))
@@ -506,13 +530,15 @@ static int HandleIncomingKCPSegment(struct KCPService* service, struct KCPConver
         break;
       }
 
-      queue   = &conversation->inbound;
-      mask    = queue->size - 1;
-      entry   = queue->head;
-      control = NULL;
-      number  = 0;
-      length  = 0;
-      count   = 0;
+      queue    = &conversation->inbound;
+      mask     = queue->size - 1;
+      entry    = queue->head;
+      stamp    = control->ts;
+      sequence = control->sn;
+      control  = NULL;
+      number   = 0;
+      length   = 0;
+      count    = 0;
 
       while ((result  == 0) &&
              (entry   != queue->tail) &&
@@ -538,24 +564,30 @@ static int HandleIncomingKCPSegment(struct KCPService* service, struct KCPConver
 
       entry = le32toh(number) + 1;
 
-      if ((control != NULL) &&
-          (entry   != congestion->rcvnxt))
+      if (control != NULL)
       {
-        congestion->rcvnxt         = entry;
-        congestion->acknowledge.ts = control->ts;
-        congestion->acknowledge.sn = control->sn;
+        // Received in order up to number
+        congestion->rcvnxt = entry;
+      }
 
-        if ((int32_t)(queue->tail - queue->head) >= (int32_t)congestion->ackthresh)
-        {
-          congestion->acknowledge.cmd = KCP_CMD_PUSH;
-          congestion->ackdue          = time;
-        }
+      // The acknowledge names the segment received, una tells rcvnxt. Its ts is the one of the
+      // earliest segment since the last acknowledge (RFC 7323): the delay of a deferred
+      // acknowledge counts in RTT, the sender's RTO covers it
+      congestion->acknowledge.ts = (congestion->acknowledge.cmd == 0) ? stamp : congestion->acknowledge.ts;
+      congestion->acknowledge.sn = sequence;
 
-        if (congestion->acknowledge.cmd == 0)
-        {
-          congestion->acknowledge.cmd = KCP_CMD_ACK;
-          congestion->ackdue          = time + congestion->interval;
-        }
+      if (((int32_t)(le32toh(sequence) - congestion->rcvnxt) >= 0) ||
+          ((int32_t)(queue->tail - queue->head) >= (int32_t)congestion->ackthresh))
+      {
+        // Out of order, after a loss: at once, the sender counts it towards fast resend
+        congestion->acknowledge.cmd = KCP_CMD_PUSH;
+        congestion->ackdue          = time;
+      }
+
+      if (congestion->acknowledge.cmd == 0)
+      {
+        congestion->acknowledge.cmd = KCP_CMD_ACK;
+        congestion->ackdue          = time + congestion->interval;
       }
 
       break;
@@ -565,9 +597,17 @@ static int HandleIncomingKCPSegment(struct KCPService* service, struct KCPConver
       entry  = control->sn;
       queue  = &conversation->outbound;
       mask   = queue->size - 1;
-      guard  = 0;
+      stamp  = control->ts;
+      delay  = (int32_t)(time - le32toh(stamp));
 
       ReleaseKCPSegment(service, segment);
+
+      if (delay >= 0)
+      {
+        // One sample per acknowledge, from the timestamp it echoes: the last transmission of the segment
+        HandleKCPCongestionRTTSample(congestion, delay);
+      }
+
       HandleKCPCongestionProgress(congestion, congestion->control.una, le32toh(number));
 
       if ((int32_t)(le32toh(number) - congestion->control.una) >= 0)
@@ -578,8 +618,6 @@ static int HandleIncomingKCPSegment(struct KCPService* service, struct KCPConver
                (control      = segment->control) &&
                (control->sn != number))
         {
-          guard |= control->sn == entry;  // Set fast-track guard, wnen sn reached
-          HandleKCPCongestionRTTSample(congestion, time - le32toh(control->ts));
           ReleaseKCPSegment(service, segment);
           queue->slots[queue->head & mask] = NULL;
           queue->head ++;
@@ -592,28 +630,30 @@ static int HandleIncomingKCPSegment(struct KCPService* service, struct KCPConver
         }
       }
 
-      if ((guard == 0) &&
-          (congestion->fastresend != 0) &&
-          ((int32_t)(le32toh(entry) - congestion->control.sn) < 0) &&
+      if (((int32_t)(le32toh(entry) - congestion->control.sn)  < 0) &&
           ((int32_t)(le32toh(entry) - congestion->control.una) >= 0))
       {
+        // The acknowledged segment is not sent again; the ones sent before it count towards
+        // fast resend, which FlushKCPConversation() makes
         number = entry;
         entry  = queue->head;
 
         while ((entry != queue->tail) &&
-               (segment      = queue->slots[entry & mask]) &&
-               (control      = segment->control) &&
-               (control->sn != number))
+               (segment = queue->slots[entry & mask]) &&
+               (segment->state & KCP_SEGMENT_NUMBERED))
         {
-          entry          ++;
-          segment->track ++;
+          entry ++;
 
-          if ((segment->track >= congestion->fastresend) &&
-              (segment->tries > 0))
+          if (segment->control->sn == number)
           {
-            HandleKCPCongestionFastResend(congestion);
-            segment->track = 0;
+            segment->state |= KCP_SEGMENT_ACKED;
+            break;
           }
+
+          // Only a segment sent before the acknowledged one was: one just sent again is not late
+          segment->track += (~segment->state & KCP_SEGMENT_ACKED) &&
+                            (congestion->fastresend != 0) &&
+                            ((int32_t)(le32toh(stamp) - le32toh(segment->control->ts)) >= 0);
         }
       }
 
@@ -977,6 +1017,7 @@ int FlushKCPConversation(struct KCPConversation* conversation, struct timespec* 
   struct KCPControl* control;
   struct timespec threshold;
   struct KCPQueue* queue;
+  uint32_t state;
   uint32_t stamp;
   uint32_t count;
   uint32_t entry;
@@ -985,6 +1026,7 @@ int FlushKCPConversation(struct KCPConversation* conversation, struct timespec* 
   int result;
 
   result      = 0;
+  state       = 0;
   service     = conversation->service;
   queue       = &conversation->outbound;
   congestion  = &conversation->congestion;
@@ -1048,6 +1090,12 @@ int FlushKCPConversation(struct KCPConversation* conversation, struct timespec* 
       segment = queue->slots[(entry ++) & mask];
       control = segment->control;
 
+      if (segment->state & KCP_SEGMENT_ACKED)
+      {
+        // Acknowledged out of order, waits for una
+        continue;
+      }
+
       if (segment->tries >= conversation->tries)
       {
         conversation->state |= KCP_CONVERSATION_DEAD;
@@ -1060,18 +1108,17 @@ int FlushKCPConversation(struct KCPConversation* conversation, struct timespec* 
       {
         if ((int32_t)(stamp - le32toh(control->ts)) >= (int32_t)congestion->rto)
         {
-          HandleKCPCongestionTimeout(congestion);
           segment->state &= ~KCP_SEGMENT_SENT;
           segment->track  = 0;
+          state          |= KCP_FLUSH_STATE_LOST;
           count ++;
         }
         else if ((congestion->fastresend != 0) &&
-                 (segment->track >= congestion->fastresend) &&
-                 (segment->tries > 0))
+                 (segment->track >= congestion->fastresend))
         {
-          HandleKCPCongestionFastResend(congestion);
           segment->state &= ~KCP_SEGMENT_SENT;
           segment->track  = 0;
+          state          |= KCP_FLUSH_STATE_CHANGE;
           count ++;
         }
       }
@@ -1106,6 +1153,10 @@ int FlushKCPConversation(struct KCPConversation* conversation, struct timespec* 
         break;
       }
     }
+
+    // The window shrinks once per flush, not once per segment sent again
+    if (state & KCP_FLUSH_STATE_CHANGE)  HandleKCPCongestionFastResend(congestion);
+    if (state & KCP_FLUSH_STATE_LOST)    HandleKCPCongestionTimeout(congestion);
   }
 
   return result;
