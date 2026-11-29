@@ -44,6 +44,7 @@ are interpreted only as mode bits.
 | `FASTSOCKET_MODE_REGULAR` | Ordinary `send` / `sendmsg` |
 | `FASTSOCKET_MODE_ZERO_COPY` | `SEND_ZC` / `SENDMSG_ZC`. The payload buffer is pinned until the kernel's zerocopy notification arrives, which is exactly why transmits hold a `FastBuffer` reference |
 | `FASTSOCKET_MODE_AUTO_CORK` | Sets `MSG_MORE` on every send of a batch except its last, letting the kernel coalesce successive small writes |
+| `FASTSOCKET_MODE_STREAM` | Receive side, with `message != NULL` on a stream or sequenced-packet socket: an empty `recvmsg` ends the stream with `POLLHUP` instead of being taken for an empty datagram |
 | `FASTSOCKET_MODE_FILE_IO` | Treats the handle as a file rather than a socket: the inbound side uses `read_multishot` instead of `recv`, and `TransmitFastSocketData()` writes with `IORING_OP_WRITE` at the current file position. Requires liburing >= 2.6 (Linux 6.7 for `read_multishot`). **On anything but a regular file this mode requires `limit = 1`** — see below |
 
 `FASTSOCKET_MODE_FILE_IO` must not be combined with `FASTSOCKET_MODE_ZERO_COPY`: the two
@@ -60,10 +61,10 @@ The `message` argument of `CreateFastSocket()` picks the inbound operation:
 
 - `message == NULL` — `recv_multishot`. Cheapest; no peer address, no control data.
 - `message != NULL` — `recvmsg_multishot`, with the header copied into the descriptor.
-  Use this on a datagram socket when the peer address or control messages
-  (`SO_TIMESTAMPING`, `IPV6_PKTINFO`) are needed. An empty `recvmsg` is an empty datagram
-  here and the receive goes on; on a stream socket the end of the stream looks the same
-  and is not reported, so a stream takes `message == NULL` (kTLS records go through
+  Use this when the peer address or control messages (`SO_TIMESTAMPING`, `IPV6_PKTINFO`,
+  `SCM_RIGHTS`) are needed. An empty `recvmsg` is taken for an empty datagram and the
+  receive goes on; on a stream or a sequenced-packet socket it is the end of the stream,
+  which needs `FASTSOCKET_MODE_STREAM` to be reported as `POLLHUP` (kTLS records go through
   [FastBIO](FastBIO.md)). Each received buffer then holds the raw
   multishot layout (`struct io_uring_recvmsg_out`, name, control, payload), and its length
   counts all of it: take buffers with `ReceiveFastSocketBuffer()` and parse each with the

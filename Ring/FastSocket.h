@@ -15,6 +15,10 @@ extern "C"
 #define FASTSOCKET_MODE_ZERO_COPY  MSG_ZEROCOPY
 #define FASTSOCKET_MODE_AUTO_CORK  MSG_MORE
 
+// With message != NULL on a stream or a sequenced-packet socket: an empty recvmsg is the end of the stream (POLLHUP),
+// not an empty datagram, after which the multishot receive would be re-armed and end at once again and again
+#define FASTSOCKET_MODE_STREAM     MSG_EOR
+
 // FILE_IO can safely retry a short write only at the batch tail.
 // Use limit = 1 for non-regular files; otherwise partial writes report EIO.
 

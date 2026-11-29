@@ -144,6 +144,7 @@ static int HandleInboundCompletion(struct FastRingDescriptor* descriptor, struct
   uint8_t* data;
   struct FastSocket* socket;
   struct FastBuffer* buffer;
+  struct io_uring_recvmsg_out* output;
 
   socket = (struct FastSocket*)descriptor->closure;
 
@@ -197,7 +198,22 @@ static int HandleInboundCompletion(struct FastRingDescriptor* descriptor, struct
   {
     AdvanceFastRingBuffer(socket->inbound.provider, completion, AllocateRingFastBuffer, socket->inbound.pool);
 
-    buffer                     = FAST_BUFFER(data);
+    buffer = FAST_BUFFER(data);
+
+    if (unlikely((socket->outbound.mode & FASTSOCKET_MODE_STREAM) &&
+                 (~completion->flags & IORING_CQE_F_MORE) &&
+                 (descriptor->submission.opcode == IORING_OP_RECVMSG) &&
+                 (output = io_uring_recvmsg_validate(data, completion->res, &descriptor->data.socket.message)) &&
+                 (io_uring_recvmsg_payload_length(output, completion->res, &descriptor->data.socket.message) == 0)))
+    {
+      // End of stream: the multishot recvmsg ends with a header that carries no payload
+      ReleaseFastBuffer(buffer);
+      socket->inbound.descriptor = NULL;
+      CallHandlerFunction(socket, POLLHUP, 0);
+      ReleaseSocketInstance(socket, reason);
+      return 0;
+    }
+
     buffer->length             =  completion->res;
     socket->inbound.length    +=  completion->res;
     socket->inbound.condition  = ~completion->flags;
