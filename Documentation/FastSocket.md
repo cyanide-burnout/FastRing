@@ -60,8 +60,11 @@ The `message` argument of `CreateFastSocket()` picks the inbound operation:
 
 - `message == NULL` — `recv_multishot`. Cheapest; no peer address, no control data.
 - `message != NULL` — `recvmsg_multishot`, with the header copied into the descriptor.
-  Use this when the peer address or control messages (`SO_TIMESTAMPING`,
-  `IPV6_PKTINFO`, kTLS record type) are needed. Each received buffer then holds the raw
+  Use this on a datagram socket when the peer address or control messages
+  (`SO_TIMESTAMPING`, `IPV6_PKTINFO`) are needed. An empty `recvmsg` is an empty datagram
+  here and the receive goes on; on a stream socket the end of the stream looks the same
+  and is not reported, so a stream takes `message == NULL` (kTLS records go through
+  [FastBIO](FastBIO.md)). Each received buffer then holds the raw
   multishot layout (`struct io_uring_recvmsg_out`, name, control, payload), and its length
   counts all of it: take buffers with `ReceiveFastSocketBuffer()` and parse each with the
   `io_uring_recvmsg_*()` helpers. The copying API and the `FILE*` bridge return the raw

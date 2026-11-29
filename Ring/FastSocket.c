@@ -139,26 +139,6 @@ static inline struct FastSocketOutboundBatch* __attribute__((always_inline)) App
   return batch;
 }
 
-// A multishot recvmsg of a stream ends with a header that carries no payload at the end of the
-// stream; re-armed it would complete the same way at once, again and again. On a datagram socket
-// the same is an empty datagram, after which the receive goes on, so the type is asked here, on
-// this path only
-static int IsEndOfStream(struct FastSocket* socket, struct FastRingDescriptor* descriptor, struct io_uring_cqe* completion, uint8_t* data)
-{
-  int type;
-  socklen_t length;
-  struct io_uring_recvmsg_out* output;
-
-  length = sizeof(type);
-
-  return (descriptor->submission.opcode == IORING_OP_RECVMSG) &&
-         (~completion->flags & IORING_CQE_F_MORE) &&
-         (output = io_uring_recvmsg_validate(data, completion->res, &descriptor->data.socket.message)) &&
-         (io_uring_recvmsg_payload_length(output, completion->res, &descriptor->data.socket.message) == 0) &&
-         (getsockopt(socket->handle, SOL_SOCKET, SO_TYPE, &type, &length) == 0) &&
-         (type == SOCK_STREAM);
-}
-
 static int HandleInboundCompletion(struct FastRingDescriptor* descriptor, struct io_uring_cqe* completion, int reason)
 {
   uint8_t* data;
@@ -217,17 +197,7 @@ static int HandleInboundCompletion(struct FastRingDescriptor* descriptor, struct
   {
     AdvanceFastRingBuffer(socket->inbound.provider, completion, AllocateRingFastBuffer, socket->inbound.pool);
 
-    buffer = FAST_BUFFER(data);
-
-    if (unlikely(IsEndOfStream(socket, descriptor, completion, data)))
-    {
-      ReleaseFastBuffer(buffer);
-      socket->inbound.descriptor = NULL;
-      CallHandlerFunction(socket, POLLHUP, 0);
-      ReleaseSocketInstance(socket, reason);
-      return 0;
-    }
-
+    buffer                     = FAST_BUFFER(data);
     buffer->length             =  completion->res;
     socket->inbound.length    +=  completion->res;
     socket->inbound.condition  = ~completion->flags;
