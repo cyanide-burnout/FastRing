@@ -260,6 +260,19 @@ static int HandleInboundCompletion(struct FastRingDescriptor* descriptor, struct
                  !(length = io_uring_recvmsg_payload_length(output, completion->res, message))))
     {
       ReleaseFastBuffer(buffer);
+
+      if ((descriptor->submission.opcode == IORING_OP_RECVMSG) &&
+          (output != NULL) &&
+          (~completion->flags & IORING_CQE_F_MORE))
+      {
+        // End of stream: the multishot recvmsg ends with a header that carries no payload,
+        // re-armed it would complete the same way at once, again and again
+        engine->inbound.descriptor = NULL;
+        CallHandlerFunction(engine, POLLHUP, 0);
+        ReleaseEngine(engine, reason);
+        return 0;
+      }
+
       CallHandlerFunction(engine, POLLERR, ENOMSG);
       goto Continue;
     }

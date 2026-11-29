@@ -59,8 +59,8 @@ typedef void (*HandleFastBIOEvent)(struct FastBIO* engine, int event, int parame
 | `POLLIN` | Asynchronous receive: ciphertext arrived and is queued | Bytes currently queued |
 | poll events | Synchronous receive: the socket poll fired; `event` is its `revents` (`POLLIN`, `POLLERR`, `POLLHUP` or a combination) | `0` |
 | `POLLOUT` | The batch in flight was accepted; `BIO_write()` is accepted again | `0` |
-| `POLLERR` | A receive error the multishot survives, a malformed or empty `recvmsg` (`ENOMSG`), a send failure, or a failed kTLS TX `setsockopt` | Positive errno |
-| `POLLHUP` | End of stream or a fatal receive error, a failed socket poll, or the ring is being released | Positive errno, or `0` |
+| `POLLERR` | A receive error the multishot survives, a malformed `recvmsg`, or an empty one the multishot survives (`ENOMSG`), a send failure, or a failed kTLS TX `setsockopt` | Positive errno |
+| `POLLHUP` | End of stream (the empty `recvmsg` that ends the multishot) or a fatal receive error, a failed socket poll, or the ring is being released | Positive errno, or `0` |
 | `0` | Progress poke requested through `FASTBIO_CTRL_TOUCH` | `0` |
 
 `BIO_free()` detaches the handler first, so it produces no event. During `ReleaseFastRing()`
